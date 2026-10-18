@@ -1,4 +1,117 @@
-// Refer 7/10/26's commit to view the first draft
+// Refer older commits to view the earlier drafts
+
+
+# DECIDED
+==========
+
+16KB, 4 way, 64 sets (taken from Nutshell core, and many others which use the same; seems to
+work well in practice, while reducing routing/gate overhead (including DFFs))
+
+I'll just have 256 64x4 DFFs for dirty. Cuz 1R1W is like 2x larger, and that also includes
+tag storage. Plus, fwds become a bit complex otherwise (minor issue).
+
+And I'll read data_sram as 8x sky130_sram_2kbyte_1rw_32x512_8; 2 macros side-by-side per
+way, one for [31:0] with wmask[3:0], one for [63:32] with wmask[7:4]
+
+As for RAW, I'll just detect if I2.w && I1.r && <double-word addresses match> and stall mem1
+based on that.
+
+Then again, see that most of the stalls need an additional cycle of stall to read the new
+data which isn't stale!
+
+And plru will now be placed in mem3; no 1-lag perf issues now, as well as better routing smwt.
+
+Will support CBO.CLEAN.
+
+
+
+Now, let's talk about cases for a brief while:
+
+Hits
+====
+
+Read
+----
+
+mem2 would've queried all ways from the dram macros (iff r_en), feeding directly to the
+way-sel-mux, whose output feeds to 64b of data in dcu2. This read data is then passed to
+a read-mask/sig-extender in mem3:
+
+Tcq(dcu2) + T(mask/sig_ext-prop) + Tsu(mem_wb)
+          |
+          + T(routing to EX) + T(in-muxes) + T(ALU + out-muxes) + Tsu(ex_wb)
+                                           |
+                                           + T(12b addr-adder) + Tsu(tag_sram)
+
+
+ready = hit
+
+
+Write
+-----
+
+Data-alignment is done in mem1. Mem2 just has a 1RW data_sram, where r_en from dcu1.d (aka
+mem1's output) goes directly to its r_en, and its inverse goes to its w_en (if that's what
+pins the macro has). Is it half-duplex; or are there separate buses for read and write data?
+
+This solves the RAW issue entirely, correct?
+
+
+ready = hit
+
+
+NOTE: Plru is updated in mem3, using hit-way. It is 1RW.
+
+
+Misses
+======
+
+DO NOT move on to mem3! Two reasons; we would need a read/write after the fill, second since
+the data sram is present proximal to mem2. dcu2 will be flushed till then.
+
+The plan is simple; evict/fill in mem2 via an fsm while mem3 flushes and mem1/mem2 stalls, and
+write to the 1RW tag_sram, while stalling mem1 and parallely letting mem2 
+
+Since tag RW is serialized like this, and data is either read or written in mem2, and dirty is
+stored as DFFs in mem2, I don't have any data/structural hazards apart from ld-use.
+
+Also, there is no stale plru issue as plru write and read never happen simultaneously; plru could
+also be 1RW
+
+Read
+----
+
+IDLE && miss && r_en  =>  GET_VICTIM
+
+GET_VICTIM  =>  victim.D ? REQ_EVICT : REQ_FILL
+// victim is read from plru; not sure if I need to gate this (the only advantage is power saving;
+   no perf/correctness issues whatsoever)
+
+REQ_EVICT && evict_ready  =>  EVICT (8-beat fsm)
+EVICT && 8th_beat  =>  REQ_FILL
+
+REQ_FILL && fill_ready  =>  FILL (8-beat fsm)
+FILL && 7th_beat  =>  WRITE_TAG (set on 8th beat)  =>  IDLE
+
+
+When WRITE_TAG is set, the tag at victim way is changed to the current tag (basically the bus
+routes from mem2 to mem1 to tag_sram's w_data; w_en is set when state is WRITE_TAG). The prev
+instr's tlb miss (if present) is ignored.
+
+When WRITE_TAG transitions to IDLE, the tag is read again in mem1 (aka there will be a mux to
+route the vaddr from mem2 to mem1), while the previous stage stalls. Now in the next cycle, the
+state == IDLE causes dcu1_stall to de-assert, while the pipeline (stall<2) resumes only after an
+additional cycle of latency; this lag could be created using this network:
+
+stall_intent => stall_ff.d
+stall = (stall_intent || stall_ff.d)
+
+
+Write
+-----
+
+The same as above, except D=1 gets set for the dirty DFFs.
+
 
 
 # TO TRY (ASIC FLOW)
@@ -11,7 +124,7 @@
 
 1. Store valid and dirty in the tag
 
-mem1 reads tag+v+d from tag_sram. Since misses stall, I don't need simultaneous R/W access for
+mem1 reads tag+v+d from tag_sram. Since misses stall, I don't need simultaneous RW access for
 tag as well as valid. The only RW issue is with dirty; on the first write to a fetched line.
 
 Two choices:
@@ -29,6 +142,10 @@ Two choices:
     I1<w, hit, !dirty> doesn't need fwd-ing, but still we'll include that path so we can
     simplify the logic and remove the comparator (the only tradeof is power, which is
     negligible).
+
+    P.S.; I would need to fwd and OR with the correct way (aka mux n OR) in MEM1's read, or
+          better, latch the fwd signal plus an addr for one more cycle in a separate ff in MEM2...
+          
 
 
 Note: don't add write masks, since we'll anyways be reading the tag+v for every instr, and
