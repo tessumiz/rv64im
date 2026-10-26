@@ -1,0 +1,131 @@
+Params
+------
+
+Since I haven't run any experiments yet to see what params are the best, I'll go with the usual.
+Might as well parametrize later. I'll borrow param vals from NutShell and similar cores.
+
+paddr: 4GB (incl MMIO)
+dcache: 16KB, 4 way, 64 sets, VIPT
+dtlb: 32-entry 4-way (8 sets) for norm ; 4 CAM for super ; 4b ASID
+
+
+What I'm planning to do is design a few experiments, predict their outcome, and actually run it
+through Librelane and see how close I've come. This helps me choose the optimal arch. I'll, for
+now, be laying out one of the proposed design. Before that, the mem params:
+
+>> dcache_tag_mem:
+
+sto: ppn[20 = 32-12], v, d
+in:  bot_addr = vipt_off[11:0], r_en = is_mem && !tlb_miss
+out: four ways feeding to MEM1_2 ff.
+
+
+Stage-1
+-------
+
+addr from EX is directly fwd to dcache_tag_mem, as well as latched in the EX_MEM1 ff. The latched
+vaddr's vpn is given to dtlb, and its trans addr is fed into MEM1_2.
+
+Flush happens here; flush fsm trans to WALK_SET, whilst the sbuff detects the prev instr is !mem and
+if exists drains to data_sram. Each way's D is read and OR-ed; if dirty, trans to FLUSH_SET.
+
+
+Stage-2
+-------
+
+Cmp chooses the way, parallely dcache_data_mem's 4 ways are read. The hit way sels the data through
+the 4:1 mux. This then feeds to the read-shift-mask on to the next stage. I don't think I need to
+experiment with placing the read-shift logic in the next stage cuz most prolly fwd-ing is going to
+form a messed up crit path with the EX stage.
+
+NOTE: the 'mux-sel' will be one-hot; no binary encoding/decoding needed.
+
+Writes happen on the 2->3 posedge; the w-mask/shift is done in this stage.
+
+
+Okay so in my prior attempts, I was using 1rw1r macros, which were like twice the area and routing
+complexity. The other sad part is that most of they were from pdks; so fixed geom, I waste like 75%
+of the address range provided. If I instead don't bank them aggressively and try to make use of the
+two ports as reads, I get the same behaviour as 1rw, at a higher cost. NutShell also uses 1rw srams.
+
+But this means structural hazs arise; RAW on data_mem (read following a write), and RAW on tag_mem
+(D: 0->1; clean-line write-hit). The first one is a big IPC loss if I stall; the second one not so,
+so I'm going to stall there; ld-use IPC dominates anyways...
+
+I'm planning to use a single entry write buff:
+
+>> 86 DFFs <= 64b + 8b wmask + (9 = 12-3)b addr + 1b v + 4b way
+
+
+Cases
+-----
+
+1. Empty wbuff
+
+(a) w then !r (incl w):  w->sram
+(b) w then non-overlapping r:  w->wbuff
+(c) w then overlapping r (aka masks intersect):  w->wbuff, stall  # haz; too infreq
+
+2. Non-empty wbuff
+
+(a) !mem:  wbuff->sram
+(b) non-ovlp r then w:  wbuff->sram; since that w happens on MEM2->3, I get a free slot!
+
+Due to (b), if a write exists in mem2, sbuff is either being wb, or empty.
+
+
+Note that I could maybe relax the current strict criteria a bit; might save some logic...
+
+
+Simultaneously, the plru updates.
+
+On misses, I'm going to trans miss_fsm: IDLE -> GET_VICTIM
+In the IDLE-GET_VICTIM posedge, sbuff drains (if any). Plru gets the victim. Then, victim way's dirty
+is checked; if yes, trans to REQ_EVICT, and when miu is ready for burst, to EVICT. After that, to
+REQ_FILL, then FILL, such that the final beat and the new tag-write happen simultaneously.
+
+I'm quite confused if to use the data from the right fill-beat, or replay the tag-read + data-read with
+muxes, all whilst stalling the new instr in MEM1... Cuz replay means +2 latency and a mux routing to
+tag_mem's address pin, while the instr in EX_MEM1 stalls and MEM1_2 as well as MEM2_3 flush. Unsure how
+much 2 extra cycles is worth if I have an L2 cache, and if I don't (current decision).
+
+Data is fwd from MEM2_3 to EX (or perhaps to ID, to mux with the reg-read), to cut crit-path...
+
+
+
+
+The experiments are going to be mainly aimed at increasing Fmax, but also might imply more about area
+and violations. The main contender right now is data_sram sitting in mem2, parallel to a measly cmp; I'm
+considering putting tag and data srams in the same stage parallely, either:
+
+1. moving tag_sram to MEM2; maximum FFs saved, at the cost of routing congestion (??) and a bad crit path;
+if not worse, as I bet data_sram is going to read slower so tag-read+cmp will almost be data-read's delay.
+
+No Fmax gains is what I predict.
+
+No new hazs introduced. Unsure if to move flush fsm to MEM2 or not; any routing issues?
+
+2. moving data_sram to MEM1; +256 FFs, but potentially the best performance gain (I predict) because:
+
+a. there is nothing in series with the sram reads.
+b. MEM2 only has a tag-cmp, a 4:1 mux and a read-mask/shift circuit, which means I could try fwd-ing it to
+   the output of the regfile's mux to relax crit path.
+
+Even if (b) fails, I need to see how much of a gain (a) gives.
+
+
+Now, consecutive RAW hazs only exist on mask-overlaps (rare, bearable). The same sbuff approach stays valid,
+but this time the place where we check moves a cycle back. That's the only difference.
+
+
+I don't believe Tsu would be an issue since we'll be using a 12b adder in EX (which is also another experiment;
+to see how worse reusing the ALU for addr calc would make the Fmax).
+
+Also, I have to see if I can fit the pg_fault check in mem1 or in mem2; crit path. I could either add the fault
+check gates at the end of the tlb way sel, or I could add them in parallel (repeating gates, but perhaps shaving
+a few ns or ps off...).
+
+
+The other lingering issue is probably stalls/flushes and rst/rstb/etc. MEM1 stalls on MEM2_miss (shorter crit
+path than the 4:1 mux and the read mask/shift, the other branch the cmp output goes to, so ig a non-issue), fls
+on MEM3_trap (no crit path here), so actually I don't think this is going to be an issue at all whatsoever!

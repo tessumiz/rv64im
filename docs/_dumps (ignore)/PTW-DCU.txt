@@ -1,0 +1,51 @@
+Assume svade for simplicity's sake.
+
+IFU1 and DCU1 masters go to a ptw-arbiter. Signals are "to: valid; from: busy, ready" for each stage.
+Either a separate arbiter or ptw is going to self-arbiter, not sure what...
+
+Due to flush behaviour and ordered exceptions (and svade thankfully!), there are no correctness issues
+here; only performance vs complexity ROI to consider.
+
+The ptw routes the 32b paddr to the input 3:1 mux (actually, a 4:1 mux cell in sky130; a caveat though
+- this is only the case if the paddr doesn't arrive too late; if so 3x 2:1 mux cells will be the most
+probable synth's choice, just a minor deal). It sets is_ptw_req=1, is_virt=0, ctrl.wb=0 through a mux
+from EX_MEM1 to MEM1_2; the instr in EX_MEM1 must stay because of the case where dcu1 is the master.
+
+Due to delay considerations of routing from the ptw to dcu1, and the fact that I need to write only if
+stall isn't asserted for MEM1, and also to assert stall on EX/ID/IFU123, I am considering latching the
+req in a buffer near MEM1 so I can take it after a 1 cycle delay. I'm not sure about how the crit path
+gets affected; after all, the main factor here is routing delay, which I know nothing about (perhaps
+another set of experiments?). Just (64b addr + 1b valid) DFFs though...
+
+If using this approach, then EX_MEM1_2 would have is_virt=0 and ctrl.wb=0 if req is there AND there is
+no struct haz stall; which means that must consider not just EX's r_en sig but this ptw-req buff's too.
+
+
+Of course, dcu1's tlb-miss takes priority over ifu1. Now, in MEM3, I'll gate the trap check with the
+ptw-req flag. The wires this 8B data both to pg_fault plus is_leaf checks as well as deriving the next
+root's addr by:
+
+
+curr_addr  = { pte.ppn2, pte.ppn1, pte.ppn0, (level == PTW_LVL2) ? vpn2 : (level == PTW_LVL1) ? vpn1 :
+vpn0 };
+
+
+I'll latch pte internally inside ptw, as that would cover for the routing delay (if it isn't just a
+phantom thing I'm imagining, which can only be explained by doing experiments...)
+
+
+So I can either do this, which is going to waste work if IF1/IF2/ID/EX has a br/trap/csr_w or MEM1/2 has
+trap/csr_w (again, no correctness issue). I can wait till they flush, or derive a signal which tells me
+if any such instrs in between would trap anytime, and wait until that signal (maybe called "take_ptw_req")
+is HIGH, stalling IF1 and flushing IF2 until that. I'm not really sure about the ROI though. A miss in
+itlb followed by instrs which flush the pipeline.
+
+Hmm...
+
+And also, I was planning to stall the EX stage till the ptw request resolves (if latching pte, there is
+only 1 extra cycle anyways for computation after each access, so I don't think I should let other instrs
+in the pipeline interleave by unstalling... I'll just let it stall till the ptw request completes; the
+ptw is responsible for de-asserting this stall if an acc-fault occurs.
+
+
+IRQ is deferred for now.

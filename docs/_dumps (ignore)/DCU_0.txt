@@ -1,11 +1,5 @@
-// Refer older commits to view the earlier drafts
-
-
-# DECIDED
-==========
-
-16KB, 4 way, 64 sets (taken from Nutshell core, and many others which use the same; seems to
-work well in practice, while reducing routing/gate overhead (including DFFs))
+# FINAL (??)
+============
 
 I'll just have 256 64x4 DFFs for dirty. Cuz 1R1W is like 2x larger, and that also includes
 tag storage. Plus, fwds become a bit complex otherwise (minor issue).
@@ -160,106 +154,6 @@ Use DFFs. Fear of routing issues, fear of lavishness (area/cost).
 3.
 Dirty stored as DFFs while valid stored in tag_sram. Dirty will be 1RW. Cost; 256 cycles on
 boot as well as area/routing cost.
-
-
-
-Stage-1
--------
-
->> (offset, valid) is fwd-ed from EX to dcache (tag_sram), while the latched ones
-   go to the tlb (not planning to keep the ff inside the tlb since I might reuse
-   the same tlb module for IFU too at which point PC is implicitly the input latch ff).
-
->> the dcache reads cache's tag_mem, while the tlb translates addr,
-   iff instr.valid is set (valid => .valid && !.exc.valid).
-
->> tlb misses are handled here; stall for ex and flush for dcu1. On a miss, the pte
-   is fetched, written on the next cycle and then 
-
->> stalls disable r_en for tag_sram to save power (how much power *does* it save at all?
-   No metrics...)
-
->> dcu1 ff <= ppn, vpn, offset, w_en, valid, valid_meta, all tag ways for the set,
-              wdata, wmask, exc, ... (pc, wb, csr, all of those)
-
->> ptw fetches can be aborted with a signal
-
-
-Stage-2
--------
-
->> cache tag cmp, tlb fault check
-
->> set, way, valid, w_en gets fwd to next stage's data_mem
-   (reduces ld use haz penalty from 3 to 2).
-
-   The compiler can't confidently reorder independent instrs before the mem op
-   since I lack an ROB while also needing precise exceptions; if the compiler
-   inserts newer instrs to execute 
-
-   Since mem ops aren't allowed to happen in the bg, the only places where re-ordering is
-   going to help will be hiding ld use haz; RAW can only be re-ordered in such a way that no
-   speculative instr which can WB comes ahead of its time.
-
->> Writes will only happen at the posedge right after stage-3; write-masking forms a
-   crit path otherwise.
-
->> exc from the previous stage (tlb/ptw page/access fault) is passed down, or the new
-   exc from tlb page fault is passed
-
->> the plru calcs the victim way.
-
-### Judge the ROI of miss after hit causing perf issues over moving the plru to stage 1
-    (lesser congestion, at the cost of an extra delayed cycle of plru update rsp reflected
-    in the next victim sel plus 3 extra ffs in dcu1).
-
->> dcu2 ff <= ppn, vpn, offset, w_en, valid, hit, hit-way, victim-way,
-              wdata, wmask, exc, ...
-
-
-Stage-3
--------
-
->> if exc is set, flush the previous instrs and handle it in this stage
-
->> track pending reqs with an ff. If this is unset, take an irq, else wait till the op
-   completes and only take the irq on the next instr.
-
->> exc/irq must gate to the cache so it can ignore the req
-
->> dcache is only going to have [in: valid, out: ready], no "busy" sig.
-
->> else, read-hit happens here. On miss, fills while stalling the prev pipes.
-
-   Two possibilies:
-
-   (a) data_sram is accessed using set_idx to get all ways in MEM2. Then, I'm going to mux the
-       right way using the hit_way; I'm not sure *where*, either in MEM2 itself or in MEM3.
-       How do I even know intuitively how to make such choices?
-    
-    (b) data_sram is accessed using way_idx to get only the 64b right way. But the sram_read
-        plus read-mask *could* potentially form a crit path. I'm unsure of the clk-to-q time
-        of typical sram macros in sky130, as well as the shape of the read-mask applicatino.
-        Might need a check in librelane later... Which means for every decision I must run a
-        tiny asic flow (of say the macro or the mask combinational circ individually)? No
-        intuition there? Oh, and then there is Tsu of mem_wb ff.
-
-   I'm also confused about the number of ways I must have for dcache; 8, or 4? I'm going
-   to have 4 for icache.
-
->> evict/fills will use moore machines directly from dcu2; since they connect to the miu.
-   NOTE: the dirty ff is present in this stage, as the prev ones don't need it at all.
-
->> on a fault here, updates dcu2's exc and unsets pending_req and asserts stall for one more
-   cycle. In the next posedge, the exc is processed.
-
->> regardless of hit or miss, the last norm write will have stall de-asserted (if no RAW);
-   for hits, this happens at the posedge right after reaching stage-3
-
->> update the plru; fwd-ing isn't worth it. This means plru victim sel *can* lag by 1 if the
-   pseudo-least recently used elm is accessed by I2; I1's victim stays the same then. This is
-   just too rare to warrant fwd-ing.
-
 
 
 Hazards

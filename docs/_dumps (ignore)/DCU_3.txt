@@ -1,0 +1,50 @@
+Only basic RAW hazards will be checked with EX's r_en signal; the comparator and
+all will only be in mem1 (since otherwise I would have to have 5 different cmps
+(permutations)). The crit path is not the issue to be fair as 12b adder is small
+compared to 64b. No comparators going to EX. And yes, I will ignore that special
+behaviour of direct-write, which is quite rare:
+
+EX MEM1 MEM2 MEM3
+R   R    W    NOP (previously a W, but got written to wbuff)
+         ^
+         |_ wbuff non-empty
+
+
+Since there is a free cycle (evict req is moore-derived from REQ_EVICT), I am also
+going to moore-derive the wbuff wb (if non-empty). I'm not sure about the crit path
+otherwise, so I'm trading it for latency which isn't a concern in this case; maybe
+change it if the ROI is found to be high, if we decide add an L2 cache.
+
+
+Regarding the plru, I'm going to read the victim into 4 DFFs (one-hot, again, not
+sure if yosys will do it for me if I write functional binary-encoded rtl...) on
+GET_VICTIM read (which is mealy-derived; not too sure about the necessity of the
+moore case above, as both in exp A as well as B, tag cmp + redn NOR for getting the
+"miss" signal is like < 50% of the longest path...). I'm not going to use a separate
+4:1 mux; I'm planning to reuse the existing way-sel mux, as one-hot; just adds a few
+100s of ps of delay, not much I suppose. Well let's see...
+
+
+I considered fwd-ing directly from beat instead of replay, but that adds a 64b 2:1
+mux that too right after data_sram read, whilst replay just adds a 12b 2:1 mux before
+the address which routes to tag (and data for exp B), which isn't a crit path due to
+our dedicated EX-adder.
+
+
+To summarize what I intend of the exps, I just wanna know if mem2 routing to the mux
+in ID is a crit path, and the ROI of moving fwd to mem3 at the cost of +1 penalty for
+ld-use (3 cycles at that point). We'll see.
+
+If after A & B I find that mem2->ID-regfile-mux is the crit path, I would certainly
+try to hide the latency of read-mask/shift by attempting to move a part to mem1 (if
+exp B and iff mem1 is NOT the crit path), and another part right after data_sram read.
+Yes, again the ROI of duplicating gates and its potential, unprecedented side effects
+on routing.
+
+
+Another concern is the TLB now. I have cut gates by 50% in the norm case; 32->16 entry,
+which is what I see common in cores of my grade. After the exps, if the TLB is what's
+the crit path, I'll try pre-decoding in EX and more.
+
+
+TL;DR anything to increase my Fmax without it being a Pyrrhic victory...

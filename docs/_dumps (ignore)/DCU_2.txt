@@ -1,0 +1,79 @@
+I won't do the tag-in-mem2 experiment, because it only saves 88 DFFs while providing no  
+new info; I can't compare the effect it has on crit path because the crit path is  
+formed by data_sram. I will only try (a) tag in mem1 and data in mem2, and (b) tag  
+and data in mem1.
+
+The point is ROI judgement; seeing what improvement paying for 256 extra DFFs buys  
+in terms of Fmax improvement, area differences (negligible in the large scale I  
+presume), at the cost of what like routing issues (I can't think of any, apart from  
+the fact that writes are more distant; mem2 reads from the latched DFF data so that  
+isn't a concern), and the more complex RAW hazards (although it doesn't contribute  
+to the Fmax presumably because the comparator and stall logic is shallow); stall if  
+mem2 or mem3 is a w, mem1 is a r and there is a mask overlap between either those  
+stages or wbuff (+1 extra comparator and a bit longer routing). To be fair, the  
+stall signal must exist for one more cycle after the hazard leaves so mem1 reads  
+the correct data; this can be created by a ff; derive it as ff.d || ff.q.
+
+The wbuff is very simple if you break it down into port contention and realize some  
+truths. The first truth is that you only need to care about the two points where  
+read and write could happen. If a write is present in mem2, for Exp A, it means  
+that wbuff is being emptied (written back), so the logic repeats without any added  
+complexity. But for Exp B, you can have 2 writes followed by a read where you  
+eventually end up in a state where wbuff is non-empty, mem2 is w, mem1 is r.
+
+In the case where EX is !r, if wbuff is non-empty and mem2 has w, simultaneously  
+write wbuff back to data and also write the new write to wbuff. If EX has an r, then  
+we have to stall for one cycle where wbuff wb and mem2_w gets moved to wbuff and  
+the read continues. Not sure about the IPC loss here; the exact case is when 2 writes  
+followed by 2 reads arrive.
+
+I can see a case where mem2 has a w, mem1 has a r which isn't overlapping, and EX  
+has an overlapping read. Since mem2 is a write, wbuff is either empty, or mem1 is  
+no-ovrlp r. In this case, if wbuff is empty, instead of writing to the wbuff and then  
+to data_sram, I could directly choose to use the stall to write the data to sram  
+(I don't think overlapping read within 2 cycles after a write is that common at all,  
+so *even if* the logic is cheap, I have decided NOT to add it just for the sake of
+complexity as that would mess up verification... And yes, I'm quite consistent with
+this philosophy, even in ptw.)
+
+I will update the plru on the 2->3 boundary (same as writes) [my previous design was
+suboptimal as I update it before a miss, like the old data as a proxy for the newly
+accessed one...]
+
+I don't need a *read* operation per se for the plru; its output muxes/circuits are  
+always active (not really sure how much dynamic power am I going to save by gating  
+this, perhaps only on the cases where different ways keep on getting accessed hence  
+the writes constantly change the bits). I don't even need to latch its output in  
+another set of ffs. At the same time, I'm going to mux data-ways with the victim-way  
+to read the dirty bit.
+
+
+NOTE: I have decided not to bother too much about dynamic power dissipation for now,
+amongst the countless things I have got to prioritize first.
+
+
+I just realized something; STA tools only care about the largest crit path regardless  
+of how much of it is actually used; now the crit path becomes plru ff mux + plru logic  
++ data mux + data read mask+shift + fwd regfile-mux. This either means (a) don't care,  
+as plru ff mux + plru logic is faster than data_sram read (actually nuanced; for the  
+experiment where data_sram is in mem2, this might be parallelized away, but in the  
+other case maybe not) or (b) add ffs to latch the way. Not quite sure.
+
+As for how to resume the r/w after the miss fsm, I'm not really sure. I could either  
+mux the input to the tag so I can read it again (only read the tag selectively into  
+its own MEM1_2 DFFs, while leaving the other DFFs intact cuz we need the pc and what  
+not to stay, so two different stall signals for MEM1_2), and then resuming it.
+
+Cost: thanks to the separate adder in EX, we don't have to care about a new crit path  
+there. I'm just going to route the addr directly from MEM1_2 to that mux. I honestly  
+don't see any crit path degradation here; just the comparator for beat == 7 routing  
+to the mux sel, which isn't anything anyways. Just +1 cycle gone that's all I see.
+
+Or (b) fwd it directly from the correct beat. This somehow lengthens the crit path  
+of mem2 (just an extra mux, again probably negligible). But I would also have to  
+gate the hit signal too.
+
+The overall argument I have is; replay is probably easier. I will just flush the  
+missed instr in mem2_3 transition and will replay the read/write. The only issue like  
+I said could be the setup time forming an issue, but then again, I only need one mux  
+for the vipt_vaddr_offset; which routes to tag and data (if Exp B).

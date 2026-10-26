@@ -67,7 +67,7 @@ package mem_pkg;
         logic [43:0] ppn;
     } icache_tag_t;
 
-    
+
     // DTLB
     localparam
         DTLB_ENTRIES = 64,
