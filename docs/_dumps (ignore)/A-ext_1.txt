@@ -1,0 +1,12 @@
+Oops, I over-engineered it. sd faults iff ld does. Which means I don't even need
+the fwd-ing mech:
+
+
+ld  rd, [mem]
+[2 NOPs]
+op  x0, rs, rd  // set a flg which ignores the fwd
+sd  x0, [mem]  // set a flg which reads the x0 (in the place of rs2) fwd
+
+
+fwds are only planned to happen to rs2 position, and IRQ will be disabled in bw
+the AMO seq.

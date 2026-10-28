@@ -1,0 +1,114 @@
+The only issue here is that the first load must only come after the mem write;
+which either means a buffer, or a clever way to pass it around speculatively.
+
+
+Unlike NutShell, I'm not planning to add separate adder/cmp circuits plus a large
+fsm + decoder in MEM2. I'm just planning to go the microcode way.
+
+Not necessarily; I'm planning to break those instrs into quads in an fsm in IF2:
+
+
+ld  x0, [mem]  // set a special flag which actually enables w to x0
+[2 ld-use NOPs]
+op  x0, x0, rs  // no flag here
+sd  x0, [mem]  // set another flag to enable fwd from x0
+ori rd, x0, 0  // set yet another flag to ditch fwds and direcly read x0!
+
+
+But tnt (which is what I'm most prolly planning to use) implicitly does the x0
+masking internally, so I only have 31 regs...
+
+
+Which leads us to the fwd-ing idea:
+
+
+FWD
+===
+
+EX_MEM1 -> ALU (fwd_mux in front of ALU)
+EX_MEM1 -> ID (regfile read mux)
+MEM1_2  -> ID  // NOTE: this gets pre-muxed to sel r_data if ld-use
+MEM2_3  -> ID
+
+
+If I *could*, I would've placed the first fwd-ing path to ID too but that would
+mean routing directly from alu_out, to an already congested, deeper mux in ID.
+
+I've prevented this timing/routing issue for the -> ID cases; now, the EX-mux
+is 2:1 while regfile has 4:1, or  possibly a mux network if the most delayed signal
+(aka MEM1_2) is deemed slow enough by yosys. We'll see this during the asic flow...
+(minor)
+
+
+FINAL AMO PLAN
+==============
+
+This previous iteration failed:
+
+ld  x0, [mem]
+[2 NOPs]  // ld-use
+op  x0, rs1, x0  // special flg to read fwd x0
+sd  x0, [mem]
+or  rd, x0, x0  // special flg to fwd x0 directly from WB (into x0(2))
+
+
+Because that would mean I would need a WB stage separate from MEM3 (the
+new wb, soon to be renamed as one too!), plus another set of long wires
+from there. Yes, MEM3 is now the final stage.
+
+Instead, this is what I'm planning to do now:
+
+
+ld  x0, [mem]
+[2 NOPs]
+or  x0, x0, x0  // special flg to read fwd-ed x0 into x0(2)
+op  x0, rs1, x0
+sd  x0, [mem]
+or  rd, x0, x0  // special flg to directly read fwd-ed x0 from MEM2
+
+
+The dummy or at the start keeps the fwd from sliding off the pipe.
+
+
+TL;DR  IF2 is going to detect AMO instrs in IF2 and then start an fsm
+which generates (and not reading a microcode table; that would prolly
+be inefficient) the required sets of instrs; I mean only the "op" instr
+is what changes between AMOs.
+
+
+
+Edge-case
+=========
+
+If rs1 is 0, it doesn't even matter since I have decided to enable x0
+fwd only to rs2. rd being x0 similarly doesn't affect anything at all.
+
+For amoswap, I'll just emit "or x0, rs1, x0"; not gonna skip it or else
+my fwd-flag on MEM2 logic breaks...
+
+AMO instrs I believe are quite rare. Yes, it costs a ridiculous 8 cycles
+(more than a trap's worth of cost), but I don't think it's going to be a
+loss over 1 IPC...
+
+
+Plus, it doesn't matter if either ld or sd goes into a tlb/miss fsm; the
+forward always happens:
+
+IF1 | IF2 | ID | EX | MEM1 | MEM2 | MEM3 (now WR)
+       ...  or , sd ,  op  ,  or     (ld retired 2 cycles early)
+
+
+EXC
+===
+
+If the exc has the is_amo flag set, store exceptions will be raised instead;
+even if the carried mcause is of a load exception gen by MEM2.
+
+
+IRQ
+===
+
+The only edge-case here is sd in MEM2 and the final rd write in MEM1. I
+will wire the special flag (regular ffs in the pipe latches) to MEM3
+and only take an IRQ once the final ori commits. All other cases of traps
+work as intended; any issues => commits never happen...
