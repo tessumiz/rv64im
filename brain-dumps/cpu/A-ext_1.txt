@@ -1,0 +1,27 @@
+Oops, I over-engineered it. sd faults iff ld does. Which means I don't even need
+the fwd-ing mech:
+
+
+ld  rd, [mem]
+[2 NOPs]
+op  x0, rs1, rd  // set a flg which ignores the fwd
+sd  x0, [mem]  // set a flg which reads the x0 (in the place of rs2) fwd
+
+
+x0-fwd behaviour will be restricted to rs2, while disabling fwd is applicable to
+either position.
+
+
+PS:
+The previous idea of keeping the initial read alive via fwd-ing would've been
+excellent if the addresses of ld and sd were different. Such a phantom instr
+would certainly not fit within 4B then.
+
+
+
+PS2 (pun)
+---------
+
+Oops, slight issue now. I need to add a flag so the first ld checks for w perm in
+the tlb. This naturally implies the store-fault exc? Dunno, we'll see later when
+we consolidate the arch (which is not too far away at all from today...)

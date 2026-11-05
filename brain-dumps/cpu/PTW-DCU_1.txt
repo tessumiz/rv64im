@@ -1,0 +1,26 @@
+tlb_miss would come right out of OR-ing norm and super. I haven't yet decided
+whether to gate the DFFs with is_virt, or let them be ON all the time and gate
+tlb_miss as (is_virt && (norm_miss || super_miss)). Gating the tlb might save
+power on bare-metal workloads (as well as on misses, but that's rare anyways)
+but might bloat up the DFF area and make its timing worse...
+
+
+The next decision I have to make is latching. I certainly need to latch MEM1's
+miss since a ptw walk will reuse the stage. But for IF1, I actually can hold it
+still; and there's no power dissipation on static states unlike resistor-trans
+logic.
+
+So (tlb_miss || tlb_miss_ff) will stall the previous stages (the ptw doesn't
+have to do anything). MEM1_2's flush will be asserted when it's a miss, unless
+there is a ptw-req pending, while is planned to be a pulse (I'm letting the
+ptw differentiate start-of-req from ongoing-req, since it already has an fsm).
+
+
+The ptw self-arbiters. When it is IDLE, it prioritizes the DCU. vpn goes from
+both IF1 and MEM1 to a mux; the ptw latches the winner's vpn as well as a flag
+to tell apart the master. At the same time, curr_root latches root_ppn from
+satp.
+
+
+Or actually, don't use ffs at all. Wire vpn from PC_IF1 and EX_MEM1 to the mux,
+as well itlb_miss and dtlb_miss_ff.q

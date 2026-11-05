@@ -47,7 +47,7 @@ module fetch import defs_pkg::*, mem_pkg::*, zicsr_pkg::*; (
             icache_bus.req.set_idx, 
             6'b0 
         };
- 
+    
         nxt_pc = 
             trap.take_mtvec ? trap.mtvec  : 
             trap.take_mepc  ? trap.mepc   : 

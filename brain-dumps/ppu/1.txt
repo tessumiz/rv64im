@@ -1,0 +1,125 @@
+NOTE: If I were to be pragmatic, I would NEVER have gone with any of this complexity.
+This is *just* a challenge I had wanted to do for quite a few months, and nothing else.
+Of course, I will point out where I think the ROI is less, but that is never going to
+really affect any of my decisions...
+
+
+
+My intent stays the same; run a supertux-knockoff which is hardware-accelerated by a
+custom ppu (regardless of how obscure it might be). The reason why I failed to get it
+demo-ready was because I was trying to squeeze every sprite from the supertux repo
+into 8x8 blocks. Which means unique tiles explode! So what I'm planning
+planning to do now (added to my earlier desire of building a compressed (but useless)
+little nemo the dream master clone) is this:
+
+
+
+I. BG (big addition)
+====================
+
+A better decision would've nevertheless been locking a fixed base tile size like
+16x16, creating metatiles, setting v=0 for all tile slots the metatile covers, and
+perhaps shrinking the output screen size to something as small as gba's.
+
+Just for the fun of it, I'm deciding to go with this obscure approach, maybe as a
+challenge rather than having anything to do with pragmatism.
+
+
+I'll support 2 bg layers. Each would be a packed array (yes, no dummy space left in
+between like our previous sparse fixed-dim tile-based approach) like:
+
+// sizes undecided...
+[x, y, tile_id, repx, repy] [<next>] ...  // (x, y) of top-left corner
+
+Packed-composites are deferred.
+
+Z-index (aka overlapping bg support) is deferred; I don't really think that's too
+common for the same layer *for our case*.
+
+Wrap-around for x-axis is also deferred (although has a good chance of appearing in
+the end result).
+
+
+Working
+-------
+
+The bg fsm iterates through the whole arr to find all overlapping rects, find their
+overlapping spans and blit them. 
+
+Searching is slow iff I'm planning to do something like combine 3 levels of supertux
+into one; or perhaps an rpg/metroidvania, at which point sorting isn't even possible
+(I would have to go with smarter approaches otherwise). Especially since my sprite
+sizes are allowed to be arbitrary, as well as use 
+
+To be honest, this *cost* is negligible compared to blitting the actual pixels. Still,
+I'm deciding to go with this...
+
+Four cases:
+
+1. only left_x inside
+2. only right_x inside
+3. whole rect inside
+4. whole rect outside
+
+The last case can be avoided by setting a rule which states a rep-rect must always stay
+less than a screen's worth of area. That leaves us with only three cases.
+
+
+Attempt-1
+---------
+
+Maintain a sorted array of [x, y, tile_id, repx, repy] acc to left_x, and a ptr tracking
+the most recent left_x for the camera. Search until a rect with left_x >= scr_left is
+found and blit everything till left_x <= scr_right thereafter. This naturally covers cases
+1 and 3.
+
+Similarly, maintain a desc-order, right_x-sorted arr of 2B ptrs to the first arr, and also
+maintain a ptr to store the further rect which was within the screen the last time in the
+camzone (visible region). Each time the cam scrolls, also let the cpu store a delta value
+(aka if x increased or decreased, just 1 bit!) and accordingly use the ptr to find rects
+belonging to case 2. Use this delta thingy for the above case (1-3 pass) too.
+
+Hmm now in the second pass there is the redundant-read issue with rects which lie entirely
+inside the camzone. Once again being honest, this is EXTREME overkill, but after the first
+1-3 pass, I'll store the ptrs of the first arr starting from the first to the last rect,
+and in the 2-pass (2-3 without this "optimization"!) I'll just prune out every rect which
+is within this bound (since it stores 2B ptrs).
+
+
+Voila! Solved right in the first attempt! I bet the other attempts are going to be notes
+or hardware optimziations and further planning. Perhaps pipelining... Or some bug related
+to carelessness choosing < vs <=. Or perhaps detailed ROI calculation, as an exercise in
+seeing how over-engineered this is for my purpose...
+
+
+
+Attempt-2
+---------
+
+The disadvantage to sorting is that each time a few bg stuff is changed, I would have to
+re-sort, and modify all the dirty sram cells in the ppu. Hmm I'm planning to support a
+valid bit in the bg tile sram (and not just an end-flag), because then I wouldn't need
+to bother about shifting data left or right. Just a harmless addition, *in addition to*
+the end-flag. So, not a packed array anymore!
+
+We'll work on LUTs this time. Waterfall/lava LUT is trivial now. I can directly change the
+bg sram directly for them, but not so for scattered tiles which animate together.
+
+I just need to support indirection (the same way I was planning to support packed-composites
+with an enum). I'm just going to have a flag which tells if the intermediate indirection
+layer is present or not. Such control flow cases would make the pipeline design more fun.
+
+
+
+Attempt-3
+---------
+
+Phew now the hard part. I am going to write a mock dram controller to the framebuff array
+accessed via verilator. Yup the miu will entirely be a C++ model, using a bus intf I must
+agree on.
+
+I was initially planning to use a ping-pong arch, kinda like double-buffering. I'll have
+two cache srams. One will receieved writes from the ppu, while the other will be sent out
+to the dram controller.
+
+Now the issue is how exactly the design of the cache as well as the dram be.
