@@ -1,0 +1,6 @@
+Attempt-7
+=========
+
+This attempt will be for a meticulous analysis of our parametres, metrics and hw,
+assuming the numbers from the prev attempt were just dummies.
+

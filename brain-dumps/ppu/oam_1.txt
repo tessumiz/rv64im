@@ -3,3 +3,14 @@ data to a 32-entry buffer sram each frame, and it has the usual x, y, flipx,
 flipy, etc. thing. Plus, arbitrary rect sizes.
 
 Nothing fancy...
+
+
+PS I *might* support decorative bg stuff here. Not sure, but once I add
+metatiling and think of the ROI of this...
+
+
+Regarding the new bg developments, I might use the same technique for OAMs,
+but they *might* overflow 31. Unsure; I don't think so but they might. In that
+case, let the final elm be sort of like a linked list? Perhaps.
+
+Lots to do it seems...

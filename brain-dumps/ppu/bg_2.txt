@@ -66,3 +66,67 @@ Qual analysis
 
 The question is, what is the throughput/physical-design ROI of spending my sram/physical
 budget over two buffers vs having a large one?
+
+
+Wait I'm ditching this attempt. I seemed to have gotten an idea.
+
+
+
+Attempt-6
+=========
+
+To be very frank, a conventional spatial partitioning approach (linearly divide the map
+into 2D regions, store them linearly, and point them to dense arrays which store idx to
+rects which overlap with them). But I want to design something new...
+
+The question is; I have solved x-pruning, but how would I prune y? A small scan_box-y
+would mean I would repeatedly check the whole region for overlapping rects. That was how
+I thought of amortizing searches...
+
+I was initially going to have a dirty bit set for every rect which belongs, but that's
+not enough time saved, more like halved. That's how I ended up at an ff queue:
+
+
+>> scanbox is (1/3rd, 1/6th) of (1920, 1080)
+
+1. Use the cam to update lx-ptr and rx-ptr using the cam-delta bit, repeat for
+   all three full vertical columns
+
+2. For every scanbox in the curr column, find all overlapping rects via lx and push its
+   relative idx 7'(idx - lx-ptr) into a 31-elm, 8b DFF queue with msb 0. Then with msb 1,
+   push (rx-ptr - idx). End it with 0xFF (32nd entry)
+
+3. Now, we iterate via ~16KB horz scanlines of w = 12 ;  2B * (1920 / 3) * 12, using the
+   DFF queue. Yes, color is rgb555 (I tried quantizing a supertux screenshot, doesn't seem
+   to be an issue at all!)
+
+4. Repeat, and each time set the first elm of the queue as 0xFF
+
+
+Stuff I'm really unsure of:
+
+a. every single number I have just laid out here confidently. I'm not going to go crazy
+   with calc and measurement, since I don't have much time left, but I'll somehow try to
+   make them sensible...
+
+b. dram latency, if a ping-pong buffer going to hide delay; min(dram, ppu-render) is a
+   substantial percent of total cycles (which itself is variable dependent on workload)
+
+
+
+NOTE:
+-----
+
+Extremely funny how someone would make a game for this arch. Splitting a bg into rects
+seems terrible tbh. I would realistically need to support diagonals (slopes; if I keep
+on supporting new geometry features I might end up squarely at a crude GPU rasterization
+pipeline from scratch!), OR perhaps make the other bg layer traditional tile based...
+
+Seems like a good compromise; first bg is tile based, and the second bg (more like fg
+at that point) is rect-based. This traditional bg is what we did for our demo, albeit
+with terrible bugs (I believe the issue was with OAMs, but it genuinely scares me this
+time since our new arch is way more complex than that dummy...)
+
+I would certainly need a compiler. The whole issue is that I would spend 8B per small
+tile. Perhaps I might in the future support metatiles ("packed-composites", a better
+name ig). Unsure...
