@@ -1,0 +1,68 @@
+Attempt-4
+=========
+
+Oops. The cache can't store arbitrary non-contiguous writes. If I use a set assoc cache
+like that then I would face massive conflict misses plus the DRAM write would be very
+slow due to non-contiguous data.
+
+So I must actually have a scan_zone which is camzone / N (aka treating the camzone like
+a grid). I don't think a traditional long scanline approach works:
+
+(a) Horz scanlines would inflate (map-ht / scanline-ht) so my y-axis assumption breaks
+(b) Vert scanlines would break my algorithm altogether, as restricting rects to fall
+    within the small width would be stupid
+
+I strongly feel like I must go with a rectangle (or a square), depending on several
+factors. Gotta reason the shape well...
+
+
+If I *do* go with such a non-lean shape, I would need to think how to deal with strides;
+aka if the final framebuff is row-major, then I can only hardware-accelerate the rows.
+Which actually doesn't really seem too bad given:
+
+1. The final framebuff's rows are much longer than its columns
+2. 4 * scan_zone_width is quite substantial (which seems to be the case)
+
+
+So the problem because much more complex; finding the right scan_box dimensions such
+that:
+
+1. DRAM writes must be fast (good burst + less latency before burst starts)
+
+2. Height not too less (increased penalty since we don't prune by y-axis), which means
+   I need to calc map_ht / scan_box_ht to see how bad it is, while map_wd / scan_box_wd
+   receives special algo to make faster
+
+3. Width not too less (limits max_w of all rects; the reason why case-4 doesn't exist),
+   which means inflexible design plus more space plus more lookups in general cuz of
+   fragmentation
+
+4. Fast 1-cycle memory is reasonable in terms of area, as well as have reasonable
+   access size with reasonable fmax
+
+
+This needs more rigorous reasoning than whatever we've accomplished tonight...
+
+
+Attempt-5
+=========
+
+This attempt will be used to do a qualitative analysis on each constraint, to choose what
+to care about the most.
+
+Well all constraints apart from (4) actually *want* the region to be as large as possible,
+each in different dimensions. I also somehow feel like constraint 2 is the most lenient.
+
+A stupid brute-force way could be to have a slower level-2 cache, but I don't think I'll
+ever afford that in my soc...
+
+So I suppose we'll start with the largest reasonable SRAM area I can afford then. Hmmph...
+
+
+Qual analysis
+-------------
+
+>> 4. SRAM area/fmax/access-size
+
+The question is, what is the throughput/physical-design ROI of spending my sram/physical
+budget over two buffers vs having a large one?

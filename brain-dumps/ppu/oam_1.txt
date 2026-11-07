@@ -1,0 +1,5 @@
+OAM is nevertheless gonna be basic. The usual kind where the cpu sends over 
+data to a 32-entry buffer sram each frame, and it has the usual x, y, flipx,
+flipy, etc. thing. Plus, arbitrary rect sizes.
+
+Nothing fancy...

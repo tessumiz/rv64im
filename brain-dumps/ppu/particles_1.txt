@@ -1,0 +1,56 @@
+I'm really liking the new "attempt-n" phrasing. Going to keep that (and the 3
+newlines separating them, rather than 2!)
+
+
+Attempt-1
+---------
+
+Since most particles bundle around a small region, I was thinking of storing them
+like marking a central point which is closest to each particle, storing it as a
+header in the particle region (adjacent to oam memory). Or since most particles
+use the same tile_id. Dunno really. Is 4B per particle a lot or should I shrink
+it to 2B per particle? Because if 2B or smth like that I could aim for smth like:
+
+[<central coord: 4B>, <tile_id: 2B>, <particle_count: 2B>, <1B: x_off, 1B: y_off ;
+  signed x/y offsets for particle 1>, <...>, ..., <central coord 2 ...>, ...]
+
+So if the cpu has to move the particles further, it can just split it into two
+parts with different central coords. But realistically we'll have at most like 250
+particles per screen. If 4B, that's a mere 1KB! If 4B, I could store x as 14b and
+has 13b and 5b tile idx (aka I'll reserve a tiny portion at the end of tile ram to
+store particle tiles, since they almost never used by oam or bg), that would be
+phenomenal I suppose.
+
+Hell, I could even at one point support affine trans for particles! Particularly
+with the palette. Which is something we'll talk about very soon. We'll be done with
+ppu design in less than a week's time...
+
+
+
+Attempt-2
+---------
+
+I would need to fix on a max amount of particles. OR a max amount of particle + OAM
+memory footprint combined so I can decide if I can bump to 8B per particle cuz that
+would allow me to use flags and what not. Yeah, it also means I need to survey what
+sort of "particle effects" are even necessary and worth the ROI. Because of our new
+second philosophy:
+
+1. CPU: Most pragmatic way
+2. PPU: Whatever I want at the moment, even after being aware of potential absurdity
+
+I don't think I would ever need to care too much about stripping features out just
+to reuse gates and pipeline stages. Unless the new arch is more elegant than the
+new feature addition...
+
+
+Or perhaps, I can go for the first idea, but with 4B, where the signed x and y offs
+plus whatever flags/data I need to transform the particles fit in 4B each. Because
+of a common ref coord, I can confidently shrink x and y coords down. I would need to
+weight the roi of more x/y space (double per bit!) to delegate it for flag/additional
+trans data.
+
+
+SELF-NOTE:
+Adders, multipliers and dividers are going to bite my fmax to death at one point. I
+should prolly think about optimizing the hardware first...
