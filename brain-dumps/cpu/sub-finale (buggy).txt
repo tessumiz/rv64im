@@ -1,0 +1,761 @@
+EX
+==
+
+vaddr
+-----
+
+A dedicated adder adds the bottom 12b of ID_EX.rs1 to a signed imm and then
+propagates the carry over the other (39-12) bits to form va
+
+NOTE: look up riscv vaddr rules, about rs1[63:39] and what if a carry ovflws
+beyond 39b. If so, this becomes a potential exc point as well...
+
+
+Wire this to the sram mux in MEM1 as well as EX_MEM1 (where sigs like wb etc.
+are 2:1 mux-ed by ptw as well, we'll see about that later...)
+
+
+misaligned
+----------
+
+>> take va's bottom 3b and f3's 2b; assert if (va[0] and hw) or (|va[1:0] or wd)
+or (|va[2:0] and dw)
+
+>> if no prev exc, propagate this to the next stage also setting 4/6 causes
+and tvals (override .mem_r with is_amo for sto-addr-misalign cause). Consider
+this for hazard checks as well...
+
+
+b_mask
+------
+
+Here is the priority of generating 1s for each of the 8 bits:
+
+1. all bits OR-ed by is_dw
+2. '[7:4] by is_w and va[2]; other by va[1]
+3. '[7:3] by is_hw and va[1:0] == 3, etc.
+4. '[7] by is_bw and va[2:0] == 7, etc.
+
+
+An OR of this, simplified by yosys/abc (abc cuz it would need to be aware
+of sky130 ctx like 4-input OR-gate and so on...). Assuming 4-input gates
+get used, this is very cheap; the slowest path is (is_bw & (&va)) and then
+the main 4-input OR-gate, which is going to be around 1.5ns in ss.
+
+
+wdata-fmt
+---------
+
+rs2 (wdata) is formatted according to b_mask and stored in EX_MEM1 directly;
+no muxing is required as only writes ever requires this 64b field in rs2...
+
+
+bcu
+---
+
+Just use two tree networks; for EQ, and LT/LTU (chosen acc to an is_sig bit)
+and finally combine them/inverts via f3 and then XOR with br_taken_spec to
+form br_mispred.
+
+
+baddr
+-----
+
+{incr/decr, pc[12:1]+imm[12:1], 1'b0}
+
+I *did* consider reusing vaddr's same unit here; 2:1 mux to choose bw pc or
+rs1, but not sure how tight timing will be, especially in thelong  wiring to
+the nxt_pc mux. Unsure; exps again, which I sadly don't have the time for...
+
+
+Anyways, wire this br_targ to the mux in front of IF1, as deep as possible as
+this one's the latest arriving signal. Wire br_mispred, take_br_actual and the
+lower slice of pc (depends on br-pred's params) to u_br_pred so it updates its
+saturating counters.
+
+Also wire it to the final mux to choose br_targ_actual,
+as well as to flush all prior stages, including this edge case:
+
+
+(X is a tlb-miss, and _X is the NOP from its flush, while _B is the NOP from
+the conditional branch instr, while Y is the nxt_br instr, also a tlb-miss;
+stalls which delay ptw_req don't matter as that would stall the frontend too)
+
+[Y]  X   _X  _B  B
+     I1  I2  ID  EX  >> M1  M2  WX
+     |               |
+     .----- PTW -----^ (ptw_req = 1)
+
+
+So I must gate ptw_req with bcu as well as flush the ptw fsm as well, IF the
+req master is the IFU.
+
+
+NOTE: I believe the separate branch adder/cmp is justified. The only thing
+I feel like justifying is the vaddr_addr. Well, I felt like all the muxes
+in MEM1 would add to the already slow EX delay, even if I wire it to the
+final mux to parallelize perhaps a few ns at best. To be true to pragmatism,
+I must actually run several experiments (I believe till STA-Mid-PnR), and
+perhaps further my intuition about physical heuristics...
+
+
+
+AMO
+===
+
+is_amo = ~ins[28] & (ins[6:0] == 0101111)
+
+# including the [1:0] == 11 check to detect illegal C-instrs in the ID stage
+  easily; I can directly route the 2 bits directly without mux-ing
+
+Since there's no b_mask for instrs, and since it's 32b, instr is available
+much earlier than in MEM2.
+
+
+Emitted:
+
+ld  rd, imm(rs1)  # check w perm too in tlb
+_   # NOP from ld-use
+_
+ex  x0, rd, rs2   # disable MEM2's r_data fwd (only)
+sto x0, imm(rs1)  # enable x0 fwd (all ID-paths, since that's easier in logic)
+
+
+FOO  STO  EX  _   _   LD  FOO
+I1   I2   ID  EX  M1  M2  WX
+          ^            |   |
+          |_____no_____,   |
+          |_____yes________, (and so are the rest 3...)
+
+
+As usual, being strict about purity even if there's no correctness concern
+just bloats the design. imo *that* is what's more obscure...
+
+
+Our fast_irq option does not really need to apply here; at most I'll save
+4 cycles (if using my first idea (refer A-ext_0.txt)). Not feeling pathetic
+enough to choose that...
+
+
+Just like for imms, I'm not going to place a 2:1 mux to choose bw norm and
+emitted; I'll split them as:
+
+* op[6:2] = ins.op[6:2] if !is_amo else choose ld/ex/sto acc to fsm
+
+* rs1 = ex  & is_amo ? ins.rd : ins.rs1
+* rs2 = sto & is_amo ? 0 : ins.rs2
+* rd  = ld | ~is_amo ? ins.rd : 0
+* f7  = ex | ~is_amo ? ins.f7 : 0
+
+
+
+MEM1
+====
+
+Cache is 16KB, 4-way, and cache-line is 64B; VIPT. 'set_idx' is va[11:6].
+
+
+TAG
+___
+
+I wanted to try out a single 96b macro, and the only things I can think
+about in favour of the banked approach is perhaps freedom to move macros
+around during floorplanning. Yeah, honestly want to do an exp, but no time.
+
+>> 2x sram22_64x48m4w8, each storing ways 1, 2 and 3, 4 each
+
+>> { ppn[20 bits], v, d, 2'bxx }  // 24b-padded for wmask to work easily;
+2'bxx cuz this padding could be any garbage, idc.
+
+
+Tag address mux choices:
+
+1. Norm; wired from va_adder
+2. Replay / V-D update during miss fsm; wired from MEM1_2.va[11:6]
+3. Ptw inj; wired as { ptw_req.paddr, 3'b000 }
+4. Resume; wired from EX_MEM1.va[11:6]
+5. Flush; wired from 6b counter 'fls_set_idx'
+
+
+I would write it like a 4:1 mux for 2-5 and a final 2:1 combining 1, since
+va_adder is the slowest. I'm really not sure if this level of carefulness is
+even necessary, but whatever...
+
+
+Writes
+------
+
+wmask is 6b per macro (48 / 6)
+
+In most cases, I only need to update v/d bits. Which means the end bytes. In
+the other cases, I have to write a new ppn from MEM1_2.
+
+So, first 2B of each way directly wired to MEM1_2.ppn[19:4], then 4b of last byte
+muxed with MEM1_2.ppn[3:0] and lower 4b of its own respective ppns latched in the
+MEM1_2 DFFs, and then calc V/D bits separately using logic. The final 2b don't
+matter since they're garbage.
+
+Cases:
+
+>> 1. write is in MEM2, D=0 and hit:
+
+* V=1, D=1 twice for each pair of ways in wdata; wdata is shared by each tag
+  macro cuz you never have heterogenous writes anywhere...
+
+* if way is 1 or 3, set wmask's third bit else the last (sixth)
+
+* enable first macro if way is 1 or 2; second if 3 or 4.
+
+
+>> 2. evict success
+
+* V=1, D=0
+
+* just like the above case except way is chosen from plru
+
+
+>> 3. first fill beat
+
+* V=0, D=X (X simplifies logic ig; miniscule "concern")
+
+* refer above
+
+
+>> 4. last fill beat
+
+* V=1, D=(write ? 1 : 0), MEM1_2.ppn[3:0] selected
+
+* all 3b of the appropriate way in wmask enabled (this is the only change
+  from the cases above)
+
+
+>> 5. In FLUSH_WALK and no way is dirty in the curr set
+
+* V=0 (for all ways)
+
+
+>> 6. In FLUSH_SET, and the way isn't dirty OR was evicted successfully
+
+* V=0 (for that way, from the 4b way-counter)
+
+
+*** IF WE SHARE A SINGLE 6b WMASK, THEN WE WOULD NEED TO MUX THE FINAL 4b
+FURTHER, ALSO FLUSHES WOULD TAKE A MINIMUM OF 128 ROUNDS!!!
+
+
+DATA
+____
+
+Once again, a worthy experiment to try out is doubling width to halve macro count.
+No time left to do that though.
+
+
+>> 4x sram22_512x64m4w8 for each way
+
+
+Cases:
+
+Share the upper 6b with the set-mux used for tag, and mux the 3b, ignoring the bottom
+3b; those are already encoded in the mask, and the only reason I'm propagating them
+is for setting tval during errors...
+
+1. Norm
+2. Replay / norm writes
+3. Wbuff writes (I'll be muxing this guy, skip to that section to read more)
+4. Ptw inj
+5. Resume
+6. 3b counter; fill/evict (including flush)
+
+
+As for the vaddr stored in EX_MEM1, its input is just vpn plus lowest 3b muxed as norm
+vs ptw-inj, concat with the 6b and 3b muxes from above.
+
+
+MEM2
+====
+
+There will be one-hot comparators (xnor and OR tree) for each way's 20b ppn, and they
+are NOR-ed together (4 input NOR gate prolly, for sky130...) (and AND-ed with 'valid'
+of course) to form 'miss'. Also, this goes to one-hot select the correct 64b data way,
+which then goes to a read-fmtter and finally wired to MEM2_WX as well as back to the
+deepest mux at the tail of the tnt regfile. Not sure if this becomes the crit path; if
+so, I can duplicate some of the fmtter logic per way to hopefully parallelize them away
+along tag-cmp. Another experiment I might not do...
+
+The other main parts are miss fsm and wbuff.
+
+One final note is that MEM1_2 is differet; it has separate stall for tag, data ways,
+and the rest as a whole to selectively latch data while retaining the others.
+
+
+Miss fsm
+________
+
+
+IDLE
+----
+
+Since I don't really have anything to write here, I'll just vent about binary
+vs one-hot fsms, and *particularly* about this obsession with creating a tonne
+of states as "moore purists" instead of only using moore for cases in which the
+other end needs the signal considerably early. Nevermind I suppose?
+
+
+INIT
+----
+
+<= IDLE && miss ('miss' is gated by MEM1_2.v)
+
+Right on the miss cycle, the next instr in WX would've updated plru. There could
+be a stale-plru perf issue if I read it right away in the next posedge; evicting
+the way which was just accessed but didn't get time to update.
+
+Read the plru (well, it's always being read...) and calc 'dirty' by AND-ing the
+one-hot victim way lines with D from each tag-way. This could never be the crit
+path.
+
+Also, if wbuff isn't empty, write it back to data_sram during this cycle.
+
+
+REQ_EVICT
+---------
+
+<= INIT && dirty
+
+Moore-wired to the miu as 'req.valid'.
+
+
+I am paranoid of adding any sort of logic right to the output of any sram macros
+apart from hand-crafted (and not generated!) and optimized ones like tnt's. Which
+means evicts would actually form a mini-pipeline:
+
+dw-counter -> DATA_SRAM -> MEM1_2 -> miu buffer -> dram ctrl
+
+An additional 64b 4:1 mux wires from the latched data ways directly to miu, where
+the sel pin is further muxed by either the plru's output (I'm unsure if I need to
+latch the victim way or not, if the delay of plru read is going to be much) or the
+2b counter 'fls_way'.
+
+We're keeping a local 3b beat counter because of the above short pipeline's lag.
+I was initially gonna let the 4 data sram macros be read into each way DFFs, but
+then decided that gating them by way wouldn't be too much of a harm. Saves a bit
+of power I guess. I'm going to do the same during replay too. Just, purity? Ironic
+that I have mocked "purists" before, whilst having had similar tendencies all the
+way along...
+
+Anyways, enable read and disable stall for the correct macro and DFFs to read data
+twice so that the first beat doesn't have to wait for the pipeline to fill once we
+move on to EVICT. Even when miu.ready is asserted as soon as possible, there is no
+correctness issues here, since EVICT is also used as a moore signal; so I don't need
+to start this double-read early as a mealy signal "INIT && dirty".
+
+
+EVICT
+-----
+
+<= REQ_EVICT && miu.ready
+
+The miu is not going to wire a beat signal to its masters; it's just gonna wire
+'beat_ready' and 'burst_done'. Only when beat_ready is true, will the local counter
+be incremented, data sram be read, and the way's DFFs be unstalled.
+
+When the local counter reaches 0, de-assert counter incr, (well I could also do the
+same for macro plus DFF but that's not a correctness concern, and I don't think I'm
+going to save much power by wasting gates on trying to make my pipeline *exact* and
+*perfect*...)
+
+Until burst_done is exerted, continue in this state. When burst_done is exerted,
+write V=1, D=0 to the tag sram (aka happens during the first cyce of REQ_FILL).
+
+
+REQ_FILL
+--------
+
+<= (INIT && !dirty) || (EVICT && burst_done)
+
+Once again, limbo state. Wait.
+
+Unlike REQ_EVICT, there is no mini-pipeline to fill here.
+
+
+FILL
+----
+
+<= REQ_FILL && miu.ready
+
+Use the local counter to write to data sram, ONLY when beat_ready is true. On the
+first beat (counter is 0), write V=0. On the last beat, write V=1, D=(is_write).
+
+
+REPLAY1
+-------
+
+<= FILL && (beat == 7)  # well, beat_done could be a slow sig, not that it matters
+
+Read the exact (yes, I've talked about this earlier, it's just taste at this point,
+which I have also admitted is nothing more than a pathetic argument), tag/data macro.
+
+
+REPLAY2
+-------
+
+<= REPLAY1
+
+Read the previously read way into the corresponding DFFs in MEM1_2, while re-reading
+the vaddr stored in EX_MEM1. This works because a tlb miss as well as a ptw req to rmw
+D=1 on new-write to a clean page are rejected when MEM2 misses; I can safely do all of
+this without timing issues because the 'miss' signal is derived early.
+
+Transition to IDLE. Done.
+
+
+
+Wbuff
+_____
+
+I was previously using 1rw1r srams (cuz they came pre-packaged), but it was massive AND
+the dimensions wasted a lot of space per macro. Ridiculous wastage like three quarters.
+So I finally moved on to custom gen sram22 macros. The trade was port contention during
+simultaneous write + read, since they happen in WX as well as MEM1 respectively. Also,
+timing was terrible. So I had to ditch my archaic design for this new one.
+
+
+>> DFFs [v, set_idx + dw_addr: 9b, way: 4b (yeah, one-hot), wmask: 8b, wdata: 64b]
+
+
+In one way, using a wbuff *is* out of order exec, saving the write until a later time in
+the future. It works cuz this deferred write can never fault, and I manually ensure that
+data dependencies (overlapping reads) are stalled, plus this buffer is written back on
+trap/rst/dcache-miss-fsm (I don't have to bother about data coherence during other cases
+cuz fence isn't a mem_op per se (~mem_r & ~mem_w) and macro access only happens on the
+very next cycle (moore, since the extra 1 cycle latency is nothing wrt flush cost)).
+
+
+The structural hazards are:
+
+ID EX MEM1 MEM2 WX
+-  r  -    w
+
+At which point I would store the wdata as well as its addr in wbuff and prioritize the r,
+but if wbuff is non-empty I would have to stall to write wbuff back while also pushing w
+to wbuff, stalling the r. This case happens less often:
+
+# assume wbuff is empty
+
+ID EX MEM1 MEM2 WX
+r  r  w    w
+
+In the very next cycle, you have the above-mentioned edge-case.
+
+
+The other hazard is data-dependency, rare for any sane binary:
+
+Stall EX_MEM1 (as well as the macros, obviously) if MEM1 has an r, and there is a write
+in either MEM1, MEM2 or wbuff (in the case of r* r _ w where r* is overlapping) which has
+a mask overlap |(mask1 & mask2) as well as same dw-addr; I added this instead of outright
+stalling on dw-addr match cuz of rmw cases like incr a large arr or repeated struct field
+access or smth like that. It's cheap.
+
+The other edge case is when WX asserts trap and wbuff is non-empty and EX has a read. This
+is the only case where wbuff is prioritized to write even with r in EX...
+
+
+>> set_idx, way and wmask from this as well as regular w is muxed and the sel pin sig is
+called 'w_src_sel'
+
+>> norm wdata is wired to wbuff.d and gated by 'push_write'
+
+
+
+Errors
+------
+
+On miu.err, fall to IDLE while also gating the tag-writes (V/D) with !miu.err. Mux
+vaddr (which is the same as paddr if is_virt is false) as tval and cause according
+to load/sto (if there already hasn't been an error).
+
+Any normal writes must be aborted; it must not be written, nor pushed to wbuff. I
+can safely commit wbuff because that pending write is guaranteed to always precede
+the error; just simulate it mentally to see why...
+
+On irq, assert 'abort' in miu while the fsm flushes back to IDLE. I need not gate
+it with only the states where there is a mem req; the miu has logic to reject a
+random abort signal from its master even if there isn't a request.
+
+
+
+All fsms will be gated by a flush signal just like regular regs. 'miss_fsm' will
+will be flushed by WX. Yes, even on irqs, since I allow fast interrupts. Yes, I'll
+just be picking up interrupts around 20-30 cycles earlier than usual (not a measured
+value, will fix on concrete ranges later) at the expense of thrashing.
+
+Which I am planning to minimize by setting D=0 right after evicts, V=0 only on
+the first fill beat, and V=1 on the last fill beat (the last one is ofc not just
+a perf concern...). I'll only be disabling irqs where wasted work cascades, with
+no "checkpoints" like my miss case; ptw walks, i/d cache flush (even for icache,
+that's 64 cycles...). I'm actually very unsure about ptw; since if any req misses
+in the cache, those will not miss a second time unless there is a conflict, which
+means in the worst case (which is not really what we must take, perhaps a middle
+ground average works better) the cost will be around 14 cycles (without considering
+pipeline flushes). I'm blatantly assuming this is a potential thrash candidate...
+
+
+
+WX
+==
+
+Previously called MEM3 (when I had WB as a separate stage), but decided to combine
+it as WX (Write eXcept).
+
+>> data_sram write, plru update, csr write happens in this cycle, while regfile w
+happens in the next (to meet timing, as evident if you read the MEM2 section...)
+
+If an instr is !.valid, it is either a NOP or exc.valid is true. Exceptions always
+have .valid unset (unlike the previous design). This was chosen to make gating
+easier, at the sole expense of setting .v=0 in places where exc is raised, as well
+as flush having to clear both .valid as well as .exc.valid, both trivial...
+
+
+IRQ
+---
+
+Interrupts can't be taken on NOPs; else I would have to use a priority network to
+find the next valid PC to jump to, which is plain overkill given how infrequently
+NOPs appear; 2 on ld-use, 1 on every br/jmp speculation, 3 total on br mispreds,
+and 3 on csr writes. Another way to make fast irq work is to fwd back the PC of
+the next stage to the prev one, to form a chain, and take that PC+4 on IRQ. Extra
+routing and muxes for absolutely no reason...
+
+IRQ is disabled when WX has is_amo set; which either means you're amidst an AMO
+or that the final AMO store is in progress. Also don't take IRQ when ptw is !IDLE,
+as well as on i/d cache flushes. As mentioned before, I allow irqs to abort i/d's
+miss fsms.
+
+
+
+CSRs
+====
+
+I'm not planning to add fwd to csr writes, so the best I can do is minimize its
+latency. I shall issue the write on the stage right before the last stage where
+an error can potentially occur; which means in MEM1, gated by MEM2's trap signal
+(WX.d.exc.valid to be exact).
+
+Also, reads must happen in ID and the required op (if necessary) in EX.
+
+>> For SATP, SUM, MXR, I need the write to occur during the same cycle the next
+instr enters IF1 after the flush; aka I must *assert* flush and jump (*assert* cuz
+the actual flush happens in the next posedge) in MEM1, a 4 cycle penalty bw MEM2
+and IF1.
+
+>> For every other CSR, the write must happen simultaneously when the instr is in
+ID; aka *assert* flush in EX, aka a 2 cycle penalty.
+
+
+I suppose this is a very reasonable trade. Can't see why I would ever need fwd...
+
+
+
+PTW
+===
+
+The ptw self-arbiters. I'm implementing svadu, so the ptw is *also* used to wb any
+newly dirty tlb entry.
+
+The ptw has two masters, IF1 and MEM1. Either wires its vpn (from the DFFs) as well
+as tlb_miss signals to it, and an 8B tlb_data as well as acc_fault and ready wires
+back to the respective stages. It injects its req directly into MEM1.
+
+Again (like wbuff), ifu ptw read reqs in ptw exec out of order due to the lack of
+side effects as well as implicit coherence imposed by fence.vma. But A/D rmw writes
+always wait for all stages from IF2-EX to clear; aka three of them have valid=0 and
+exc.valid=0.
+
+
+The ptw prioritizes MEM1 req if both exist simultaneously. It trans from IDLE ->
+INIT, while also latching the chosen master's number (0 for ifu, 1 for dcu) as
+well as 27b vpn. It also sets level as 2 (the reason why I'm not letting this be
+set on the final cycle, like IDLE, will be evident right away).
+
+To support svadu, I'll also have a 20b buffer to latch the previous pte's ppn.
+
+This rmw_addr_buff, as well as satp.root_ppn as well as pte.ppn routed directly
+from WX stage are muxed to form a single 20b page number, and concat with the
+respective 9b section from the latched vpn of the master according to lvl2/1/0.
+
+This gets wired to MEM1 as well as a ptw_req signal (generated as INIT | (
+WALK & is_ptw)).
+
+A stall signal is routed from MEM1 back to the ptw. The only criteria is that
+EX_MEM1 must move to MEM1_2 in the next cycle; else the req won't be injected.
+
+A good thing is that I don't need to care about data hazards because I already
+deal with that in MEM1; unlike my previous design where I had to insert those
+in the stages before, like more permutations of mask-overlap checks. EVEN if
+that were the case, I wouldn't have those data-haz networks on the ptw inj
+side cuz fence.vma would flush the stale walk anyways...
+
+
+Also, set is_ptw=1 (yes, a separate marker flag), wb=0, r_en=1, is_virt=0, and
+b_mask=0xFF. For reads.
+
+The ptw fsm then transitions from INIT -> WALK. exc.valid, is_ptw as well as
+rdata wires from WX back to ptw. Upon seeing is_ptw, the read pte is checked for
+obvious faults, a page_fault signal formed if so, pte.ppn prepped to be latched
+in rmw_addr_buff in the next posedge, and the cycle continues till either a leaf
+or a fault is encountered.
+
+For INIT, satp.root_ppn is chosen; for WALK, pte.ppn is chosen.
+
+Oh, and additionally is_mega and is_giga signals are also routed back to the
+respective masters; well, all these signals except for acc/pg fault are routed
+as one common wire, with 'ready' only asserted for the req's master.
+
+If it's a leaf, and A=0 or D=0 & is_w, as for the wdata, I'll just wire the byte
+which contains A and D, only change those necessary bits, assert b_mask only for
+that byte, and then issue another req with w_en=1. If ifu, I would need to wait
+till all prev instrs pass through.
+
+
+
+WAIT a better idea would be to leave EX_MEM1 alone and inject the req into a ptw
+req buffer storing the addr, whether read or write and of course the valid bit
+and muxing that (along with other sigs like wb=0 and all) to MEM1_2. So for dcu
+reqs, I will flush MEM1_2 while injecting the data and stalling all prev stages,
+and at the end aka leaf or error, transition to a REPLAY state to read EX_MEM1
+again while flushing MEM1_2 and stalling the prev stages and then resuming...
+
+For the ifu, I will not flush MEM1_2; instead, I will let that instr pass thru
+while inj. Notice that EX_MEM1's old instr which was passed thru is overshadowed
+by the ptw-req buffer while it gets overwritten, so safely consumed.
+
+Another BIG reason I made this transition is because now, I don't even need a
+separate rmw_addr_buff!!
+
+As usual, abort ptw based on its stored master flag; br + trap + csr for ifu,
+only trap for dcu (csr flushes can't exist there).
+
+
+
+TLB
+===
+
+This will be split into a norm-page set-assoc cache as well as a super-page CAM.
+
+DTLB; 32 entry, 4 way norm + 4 entry super CAM
+ITLB; 16 entry, 4 way norm + 4 entry super CAM
+
+ASID will be 4b (16 processes is enough, since they anyways would have to be
+interleaved...)
+
+These params are subject to change any time (although the super CAM seems reasonable
+enough to stay fixed at 4 entries).
+
+As usual, I'm very unsure if to store tag and data separately or not. We had to in
+the case of cache cuz we were using macros.
+
+
+Valid bits are stored separately (36 + 20 DFFs in total for i and d combined), so I
+can have 1-cycle flushes.
+
+
+IFU
+===
+
+mepc/sepc/mtvec/stvec is muxed early so I only route 64b. Then, satp/sum/mxr, then
+br mispred, then remaining csrs, 
+
+
+On fence.i, detected in IF2, I will trigger the icache flush fsm by routing the wire
+back, as well as gating the tlb_miss wire with it so nothing happens apart from the
+flush fsm.
+
+
+br-pred
+-------
+
+I am not going to use a fat gshare, nor a BTB. I will take the speculative branch,
+or the deterministic unconditional jump directly in IF2 (while flushing IF1_2). I
+will use a 2b saturating counter, 64 entries and pc[7:2] as set-idx. This is just
+128 DFFs. No srams, nor a tonne of DFFs wasted. This direct mapped approach will
+(hopefully) predict most local branches well (sparser jumps will surely suffer from
+aliasing).
+
+The only caveat is a compulsory 1 cycle penalty on every br/jmp. But yeah that was
+3 before so...
+
+A recent optimization I've decided on is reading the 2b counter in IF1 (prevents
+the DFF read from being a crit path alongside the mux sel in IF2), wiring the MSB
+as br_taken_spec to the mux selecting the target in IF2 (yes, I'm planning to add
+an adder there. Still much cheaper than a fat BTB), and propagating the 2b all the
+way till EX so that I don't need a rmw nor 2 ports to incr/decr on mispreds and w
+the feedback... So 2b + saturating incr/decr (depending on the polarity of mispred)
++ br_mispred is wired to the br-pred, which is supposed to write in the very next
+posedge (whilst reading, which isn't really an issue anyways as it will be flushed)
+
+
+FLS/FENCE
+=========
+
+The thing with fence is that I would need to prevent any fsms with side-effects
+from kicking in IF1/IF2. The earliest I can detect the fence is in IF2, so I can
+gate tlb_miss with it so I prevent a ptw fsm; well it isn't for correctness since
+I only allow speculative *reads* to get injected, but it's for performance cuz why
+ever stall the fence behind a chain of injected fill/evict fsms? I mean the ROI is
+not poor since gating is cheap, especially since tlb_miss arrives relatively early
+especially compared to the pg_fault signal, plus it doesn't have to drive a lot of
+of stall signals (unlike MEM1's).
+
+The only "side-effect" possible in ifu is flush itself. The real issue is when an
+instr before the fence reaches MEM1 or MEM2. The cheapest fix for this is let any
+fls instr in MEM1 or MEM2 flush EX_MEM1. Since tlb flushes are 1 cycle, I can fls
+both i and d when fence reaches MEM1 (on the next posedge). Well while this feels
+"purer" I would still go with flushing IF1_2 if there is any fls in any stage. Not
+for "power savings" (a ridiculous claim at this scale), but it's easier to reason
+about whilst being cheap.
+
+I will trigger the icache flush fsm earlier; when IF2 detects a fence.i cuz then I
+can parallelize work. That doesn't mean I can safely let it handle the tlb_miss
+gating; prior miss fsms could take longer and icache flush could complete early.
+I don't really need to gate the fsm trigger with the stall signal; once the fsm
+starts, only a flush could end it. This is the best bet.
+
+
+DCache flush is taken in MEM2. There will be a 6b fls_set counter, a 2b way counter
+(I *could* use a priority network here to skip checks, but 4 checks is measly in
+comparison to the rest of the work done...), and the usual 3b counter for evicts.
+
+Right until the final set's second-last way, I don't even need to wait for the
+miu to tell me evict was successful (burst_done). I will wait for the burst_done
+signal only at the end, so that the error doesn't get delegated to the next instr.
+This way I don't wait 2 cycles for the mini-pipeline to empty.
+
+
+FWD
+===
+
+I have designed it like this around hunches on timing (including routing). I
+don't really have the time to perform experiments and see how much they matter,
+as well as *why exactly* and learn to have better hunches. It takes a long time
+to get all of these design variations till STA-Mid-PnR...
+
+
+>> EX_MEM1 => alu operand mux
+Wired to the deeper mux (minimal gains since routing length is small and it's
+directly driven from a DFF)
+
+>> EX_MEM1 => ID (2 muxes right after regfile)
+
+>> MEM1_2 => ID
+
+>> MEM2's r_data => ID
+Potential crit path; place at the deepest mux. You also need the fwd unit to
+check is_amo to selectively disable this fwd.
+
+>> MEM2_WX => ID
+
+
+On .is_amo & .sto (without .sto gating, I could fwd old data to rs1 (unlikely
+that people use 0 as base addr but that still is a correctness issue), as
+well as to EX if it's in ID and WX has a dummy op writing to x0), let ID lax
+its x0-enforcement in its primary mux.
