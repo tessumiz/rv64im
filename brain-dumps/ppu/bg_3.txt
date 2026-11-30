@@ -1,6 +1,138 @@
 Attempt-7
 =========
 
-This attempt will be for a meticulous analysis of our parametres, metrics and hw,
-assuming the numbers from the prev attempt were just dummies.
+Hmm, now it's time to compress things even further. The first way (which I believe
+had been mentioned before) is to allow repeatable composites.
+
+But recently, I just spent enough time with little nemo the dream master's art (esp
+stage 3) that I feel like making solid-filled rects a primitive, and allowing them
+to stack on top of each other. Well, the ambition went so far as to build a flexbox
+in hardware, even supporting dynamic bg, but I don't have half the time for that.
+
+Instead, I've reached a sane middle ground (I believe...), which allows rects to be
+stacked across either dimension, taking one cross-dim common plus deriving coords by
+accumulating. This is basically a way to prevent repetition of data by adding a ctx
+to it.
+
+Things I ended up at in the last week:
+
+
+1. Having two primitives, FILL_RECT and SPR_RECT
+
+2. Creating composites out of repetitions of those, including sub-composites
+
+3. Composites can stack using VERT or HORZ, including ABS for overlay (the same old
+   one). Basically, a *flat* tree (yes, it also allows refs so technically it isn't 
+   flat in all cases) of those with metadata for not just correctness but for perf,
+   plus rules for ABS which I'm about to lay down shortly...
+
+4. Something even further that can be done is a flag (plus meta) to change precision
+   of stored data, and perhaps trim their range down; a true cmpr fmt.
+
+
+Several issues I'm facing now; preventing metadata bloat (what's the point of all of
+this otherwise?), making culls with scanline faster, finding a way to decompress the
+codec into plain repetitive rects if possible, edge cases with ABS inside ref comps
+within stacks, avoiding imuldiv as much as possible whilst finding crude ways to do
+it at places where I just can't go without them.
+
+
+NOTE: (cont. att-6), let's scale down scr dims to 640x360 (fullscreen HD was a poor
+delusion I had to ditch much later). Scanbox would be 320x120, scanlines would be
+320x12 (2 of those is 15KB then). I'm very unsure about scanbox/scanline dims; might
+change later. I need to somehow make them reasonable.
+
+
+
+Attempt-8
+=========
+
+I'm gonna encode a window from stage 3, dissected as:
+
+<comp>
+  <v>
+    <h>
+      long light blue fill_rect,
+      comp*,
+      long lb fill,
+      comp*,
+      long lb fill
+    <\h>
+
+    lb fill,
+    dark blue fill
+  <\v>
+
+  <abs>
+    { x, y, w, h, spr_rect (just a random overlay I added for fun) }
+  <\abs>
+</comp>
+
+
+comp* is a ref to:
+
+<v>
+  fillrect darkblue short,
+  <h>
+    db fill,
+    spr_rect window
+  <\h>,
+
+  lb horz fill
+<\v>
+
+<abs>
+  { some other overlay }
+<\abs>
+
+
+The mandatory meta I must have is a 2b tag (HORZ/VERT/ABS/<fill this later) and
+the cross-dim (if STK) / rel coords (if ABS). We'll talk about C flag later (if
+at all).
+
+Let's ditch repeatable top-level composites for now (would prolly need two reprs;
+4B and 8B). Assuming 12.8 horz screens and 5.69 vert screens, I can spend 13b and
+11b resp for x and y.
+
+
+Comp becomes:
+
+[ type: 2, x: 13, y: 11, w: 9, h: 9, { idx: 10, <10b space> } ]
+
+type: COMP, SPR_RECT, FILL_RECT, _  (nope, no time for anim LUTs...)
+ref : 1024 sprs/comps are more than adequate
+dims: 2^9 >= scanbox_w as well as scr_h
+
+
+We will have an sram to store:
+
+[ comps <1B-aligned> | padding if necessary | spr_rects <4B, and 4B-aligned> ]
+
+
+SPR_RECTs *here* will be:
+
+[ vram_idx: 16, w: 7, h: 7, flipx: 1, flipy: 1 ]  // allows 128KB VRAM *max*
+if 2B-aligned
+
+
+FILL_RECTs (once again, *here*) will be inlined:
+
+[ type: 2, x: 13, y: 11, w: 9, h: 9, { pal_idx: 8, <12b space> } ]
+
+
+I *could* add a separate is_inlined bit and support both indirection for fill-rects
+(to simultaneously change colors), or inlined spr, but I'm not trying to fill my
+ppu with specs... If you need indirection, just store fillrects as comps.
+
+
+We'll talk about comps in the next attempt.
+
+
+
+Attempt-9
+=========
+
+Hahah I'm witness to a vestigial artefact, my "attempt" phrasing (legacy now) since
+I'm planning and progressing much more than I'm re-iterating...
+
 
