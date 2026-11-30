@@ -1,0 +1,57 @@
+<skipping over all the other design changes I have made...>
+
+
+While writing the mux sel sigs for MEM1, I just realized how I had, in one
+state of mind, thought of TAG and DATA working with different set indices
+simultaneously, but then later shared that mux in common. I'm trying to find
+what I can't take in common and mux them further.
+
+
+The only cases we're concerned about are where simultaneous access to tag
+and data happens, and their sets differ. This means most of the overlap
+would be some kind of attribute change (V or D) and simultaneous access
+to data, like wbuff writing back.
+
+
+Hits
+----
+
+Tag is updated for r, norm-w and d_upd. Data is upd for r, norm-w and
+wbuff-w.
+
+>> w_w or wrrww; reading tag whilst writing to another set in data
+ex_adder ; M2.wbuff
+
+>> w* (asterisk implies w to clean way); d_upd wants to rmw D:0->1 while w
+wants to wb to data.
+No issue; both M2
+
+>> rrw*w; same case, except with wbuff...
+M2.norm ; M2.wbuff
+A possible solution; use a DFF to serialize them.
+
+
+Misses
+------
+
+Wbuff wb actually happens during INIT -> (either REQ_) with no tag ops in
+parallel. Plus, regular tag upd before/after fill happens in its own cycle;
+even if not, the set is the same.
+
+
+Flush
+-----
+
+No wbuff; it empties when fence enters MEM1.
+
+
+All of them comes from the only case where I can't choose M2.wbuff for data.
+Since TAG doesn't even need wbuff, I can just wire M2.norm to tag and then
+M2.norm mux M2.wbuff to data (including dw idx)...
+
+
+
+TLB
+---
+
+Ways have been cut to 2 in fear of 
