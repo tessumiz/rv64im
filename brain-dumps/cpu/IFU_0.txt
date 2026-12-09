@@ -1,0 +1,68 @@
+I'm deciding to add the C extension, as well as g-share + btb.
+There are two reasons:
+
+>> The excuse: I'm not going to spend much on the icache nor the itlb, so
+ins density is something I would appreciate always. Plus, g-share plus btb
+would be the most IPC I can buy for not too terrible a cost right now...
+
+>> Real reason: I feel inadequate mirroring the DCU and slapping its
+trimmed version as the IFU, basically tired of writing some boilerplate
+instead of a genuinely complex frontend. Also, the thrill of RV64IMAC...
+
+
+Primer
+------
+
+Once the 2B instr is read, I will just have a C->Norm convertor as well as
+an err_gen unit.
+
+
+The only real problem I have to solve is dealing with straddling while
+minimizing any perf costs. I must choose my data macro width to minimize
+this straddling; 1 top-straddle of 4B norm instrs every W width. This way,
+I pay two different penalties:
+
+1. Timing delay from choosing within the buffer zone; either via shifting
+or custom mux logic (I'll talk about this right away).
+
+2. Straddling cost, which requires another 1 or 2 cycles for fetching the
+next W bytes of data.
+
+
+1. Contained straddle
+---------------------
+
+A naive approach would be to have two sets of 4B muxes, aligned to 0 and 2
+and then muxing further between them:
+
+1 2 3 4 5 6 7 8 ...
+|_____| |_____|  <- mux layer 1
+
+
+3 4 5 6 7 8 9 A ...
+|_____| |_____|  <- mux layer 2
+
+
+2:1 mux-ed to form the result. But instead of AND-OR of 1, 5, 9, ... and
+the same of 3, 7, B, ..., we can derive the logic directly by AND-OR of
+1, 3, 5, 7, ... and so on. I believe this is a more optimized version with
+even/odd 2B muxes.
+
+Gotta weigh shifter vs flat mux vs even/odd then. Also got to think about
+a sane sram22 data W I can fix...
+
+
+2. Straddle hazard
+------------------
+
+If PC % W + 1 is W - 2B and ins is norm, push the lower half to 16 DFFs,
+set V = 0 on the curr ins (as well as prev fetched ones, aka a flush) and
+set a flag DFF which marks a straddle-stitch operation. Wire this to the
+error handler. This is merely a watered down version. I'll elaborate on
+this later.
+
+LINGERING UNCERTAINTIES: Since I was too lazy to do exps for any sort of
+measurements, I'm unsure about having decided to store V and D in dtag
+sram as well as paranoia like being adamant of not adding any logic after
+macro douts. I'm unsure now, but it'll work so I'll let it be. Exps are
+too tedious to perform...

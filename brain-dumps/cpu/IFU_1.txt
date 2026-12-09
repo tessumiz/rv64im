@@ -1,0 +1,27 @@
+New issue; how do I increment PC then? Also, I incur a 2 cycle penalty
+on straddle hazs.
+
+
+I'm aware of using a fetch buffer, but let's nevertheless talk about how
+to circumvent the first issue.
+
+
+*If* C and N were clustered, for regular PC incr, instead of eating up
+a mandatory 1 cycle penalty every instr, I could've added a small
+hysterisis latch which decides the PC incr, along with a separate checker
+logic to flush on C <-> N transitions and toggle the latch.
+
+But since they aren't, I could've gone for something smarter (2/4 1b pred,
+just like br pred), but I won't because:
+
+1. Cold + aliasing conflicts
+2. Doesn't reduce straddle haz penalty at all
+3. Quite darn complex to build correctly and verify
+
+
+I've successfully converged back at fetch buffer (just like NutShell)...
+
+
+IFB
+---
+
