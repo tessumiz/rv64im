@@ -19,9 +19,63 @@ just like br pred), but I won't because:
 3. Quite darn complex to build correctly and verify
 
 
-I've successfully converged back at fetch buffer (just like NutShell)...
+I've successfully converged back at fetch buffer (just like NutShell), or
+have I missed something?
 
 
-IFB
----
+Yet another detour
+------------------
 
+Let's think from first principles. We can solve the PC increment issue by
+decoupling IF1/2 to only produce W width data on demand, while IF3 stores
+the bulk and consumes it as necessary. The major issue is straddle haz.
+
+Let's try to minimize DFFs by assuming ICCH W is 4B (yes, fills take around
+double the time now, we'll think about that later...). The only thing I
+have to do is maintain a rolling, consecutive window of 4B (old) | 4B (new)
+and stitching the top half of old with bottom of new in IF3 if a straddle
+occurs. This is literally all that I need; the invariant that a new must be
+present for every old, regardless of in a buffer or as output of the way mux
+in IF2.
+
+This basic model is only threatened on the boundary of no-br/jmp | br/jmp.
+
+Further progress made; now the only issue is straddling at br/jmp boundaries.
+It is inevitable; at every boundary regardless of W size, if the final instr
+is a 2-aligned norm, then I would need to fetch both the next W (new) for
+stitching as well as the br/jmp W. Which would require an extra cycle I must
+buy from somewhere else so that IF1 can stay ahead while guarantee-ing old |
+new.
+
+Oopsie my bad; stitching the bottom half of new would obliterate my timing.
+Now, I'm deciding to split it into two modes on any given linear run:
+
+1. Let 'new' remain garbs, and IF2 stay in the +1 phase.
+2. Let IF2 populate 'new' as well and trans to +2 phase.
+
+The transition from costs a 1 cycle penalty.
+
+
+Cases of norm straddle (start == after a br/jmp/trap):
+
+1. Starts as 0-aligned norm, has a 0-aligned C smwhr => mode 2; no penalty
+2. Starts as 2-aligned C; no penalty again
+3. Norm starts 2-aligned; 1 cycle penalty to fill-in 'new'
+4. Norm straddle at the end in mode-1, with the next ins a taken br/jmp
+
+
+Mode-2 trans can also happen on any sort of stall (I mean, stall is anyways
+coupled to the very first stage, prolly not a crit path cuz the logic is
+quite shallow...)
+
+
+I'm aware this is solved by making W as 8B but I'm trying to save DFFs both
+in IF1_2 as well as IFB as some kind of a sport. The original design remains
+similar to DCU; ICCH latches its ways to IF1_2 and only in the next stage is
+cmp plus mux done; paranoia.
+
+
+If I decide to gobble the mandatory stall just for the sake of the sport, the
+only issue left now is the norm-straddle | br/jmp in mode-1 case. I'll try to
+solve it as well as do a basic probability analysis of potential IPC loss due
+to my adamant decision in the next dump...
